@@ -194,3 +194,112 @@ def test_proxy_fix(monkeypatch, kwargs, base, url_root):
         response = Client(app).open(Request(environ))
 
     assert response.location == f"{url_root}parrot"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "headers"),
+    (
+        pytest.param(
+            {},
+            {"HTTP_X_FORWARDED_FOR": "not-an-ip"},
+            id="for not an ip",
+        ),
+        pytest.param(
+            {},
+            {"HTTP_X_FORWARDED_FOR": "203.0.113.7:1234"},
+            id="for with port",
+        ),
+        pytest.param(
+            {},
+            {"HTTP_X_FORWARDED_PROTO": "https://evil.example#"},
+            id="proto with host",
+        ),
+        pytest.param(
+            {},
+            {"HTTP_X_FORWARDED_PROTO": "javascript"},
+            id="proto not http",
+        ),
+        pytest.param(
+            {"x_host": 1},
+            {"HTTP_X_FORWARDED_HOST": "evil.example/path"},
+            id="host with path",
+        ),
+        pytest.param(
+            {"x_host": 1},
+            {"HTTP_X_FORWARDED_HOST": "evil.example:99999"},
+            id="host with invalid port",
+        ),
+        pytest.param(
+            {"x_port": 1},
+            {"HTTP_X_FORWARDED_PORT": "99999"},
+            id="port out of range",
+        ),
+        pytest.param(
+            {"x_port": 1},
+            {"HTTP_X_FORWARDED_PORT": "8080/path"},
+            id="port with path",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "//evil.example"},
+            id="prefix protocol relative",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": ".evil.example"},
+            id="prefix host",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "/../evil"},
+            id="prefix dot segment",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "/%2fevil.example"},
+            id="prefix encoded slash",
+        ),
+    ),
+)
+def test_proxy_fix_ignores_invalid(kwargs, headers):
+    def app(environ, start_response):
+        assert environ["REMOTE_ADDR"] == "192.168.0.1"
+        assert environ["wsgi.url_scheme"] == "http"
+        assert environ["HTTP_HOST"] == "good.example"
+        assert environ["SCRIPT_NAME"] == ""
+        start_response("200 OK", [])
+        return [b""]
+
+    environ = create_environ(
+        environ_overrides={
+            "REMOTE_ADDR": "192.168.0.1",
+            "HTTP_HOST": "good.example",
+            **headers,
+        }
+    )
+    app = ProxyFix(app, **kwargs)
+    assert b"".join(app(environ, lambda status, headers: None)) == b""
+
+
+def test_proxy_fix_normalizes_valid():
+    def app(environ, start_response):
+        assert environ["REMOTE_ADDR"] == "2001:db8::1"
+        assert environ["wsgi.url_scheme"] == "https"
+        assert environ["HTTP_HOST"] == "good.example:8080"
+        assert environ["SCRIPT_NAME"] == "/prefix"
+        start_response("200 OK", [])
+        return [b""]
+
+    environ = create_environ(
+        environ_overrides={
+            "REMOTE_ADDR": "192.168.0.1",
+            "HTTP_HOST": "spam",
+            "HTTP_X_FORWARDED_FOR": "[2001:db8::1]",
+            "HTTP_X_FORWARDED_PROTO": "HTTPS",
+            "HTTP_X_FORWARDED_HOST": "good.example",
+            "HTTP_X_FORWARDED_PORT": "08080",
+            "HTTP_X_FORWARDED_PREFIX": "/prefix/",
+        }
+    )
+    app = ProxyFix(app, x_host=1, x_port=1, x_prefix=1)
+    assert b"".join(app(environ, lambda status, headers: None)) == b""
