@@ -30,10 +30,18 @@ but trusted value from the closest proxy.
 
 from __future__ import annotations
 
+import ipaddress
+import re
 import typing as t
 import wsgiref.types as wt
 
 from ..http import parse_list_header
+from ..sansio.utils import host_is_trusted
+
+# A prefix is a path, so it must not contain characters that would let it
+# change the host or scheme when it is used to build a URL, or that are
+# not valid in a WSGI ``SCRIPT_NAME`` value.
+_prefix_invalid_re = re.compile(r"[\x00-\x20\x7f\\?#]|%(?:00|2f|5c)", re.IGNORECASE)
 
 
 class ProxyFix:
@@ -125,6 +133,65 @@ class ProxyFix:
             return values[-trusted]
         return None
 
+    @staticmethod
+    def _validate_for(value: str) -> str | None:
+        # Some proxies bracket an IPv6 address. ``REMOTE_ADDR`` is the
+        # bare address.
+        if value.startswith("[") and value.endswith("]"):
+            value = value[1:-1]
+
+        try:
+            ipaddress.ip_address(value)
+        except ValueError:
+            return None
+
+        return value
+
+    @staticmethod
+    def _validate_proto(value: str) -> str | None:
+        value = value.lower()
+
+        if value not in {"http", "https", "ws", "wss"}:
+            return None
+
+        return value
+
+    @staticmethod
+    def _validate_host(value: str) -> str | None:
+        if not host_is_trusted(value):
+            return None
+
+        return value
+
+    @staticmethod
+    def _validate_port(value: str) -> str | None:
+        if not value.isascii() or not value.isdigit():
+            return None
+
+        port = int(value)
+
+        if not 1 <= port <= 65535:
+            return None
+
+        return str(port)
+
+    @staticmethod
+    def _validate_prefix(value: str) -> str | None:
+        # ``SCRIPT_NAME`` is empty or a path starting with a single
+        # slash and not ending with a slash. A value such as
+        # ``//example.com`` or ``.example.com`` would change the host
+        # when used to build a URL.
+        if not value.startswith("/") or value.startswith("//"):
+            return None
+
+        if _prefix_invalid_re.search(value):
+            return None
+
+        if any(segment in {".", ".."} for segment in value.split("/")):
+            return None
+
+        return value.rstrip("/")
+
     def __call__(
         self, environ: wt.WSGIEnvironment, start_response: wt.StartResponse
     ) -> t.Iterable[bytes]:
@@ -144,24 +211,36 @@ class ProxyFix:
             }
         )
 
-        if x_for := self._get_real_value(
-            self.x_for, environ_get("HTTP_X_FORWARDED_FOR")
-        ):
+        # A selected value with invalid syntax is ignored, as
+        # documented, rather than trusted verbatim. Otherwise a value
+        # for one field could change another field when it is used to
+        # build a URL, such as a scheme containing a host.
+        if (
+            x_for := self._get_real_value(
+                self.x_for, environ_get("HTTP_X_FORWARDED_FOR")
+            )
+        ) and (x_for := self._validate_for(x_for)) is not None:
             environ["REMOTE_ADDR"] = x_for
 
-        if x_proto := self._get_real_value(
-            self.x_proto, environ_get("HTTP_X_FORWARDED_PROTO")
-        ):
+        if (
+            x_proto := self._get_real_value(
+                self.x_proto, environ_get("HTTP_X_FORWARDED_PROTO")
+            )
+        ) and (x_proto := self._validate_proto(x_proto)) is not None:
             environ["wsgi.url_scheme"] = x_proto
 
-        if x_host := self._get_real_value(
-            self.x_host, environ_get("HTTP_X_FORWARDED_HOST")
-        ):
+        if (
+            x_host := self._get_real_value(
+                self.x_host, environ_get("HTTP_X_FORWARDED_HOST")
+            )
+        ) and (x_host := self._validate_host(x_host)) is not None:
             environ["HTTP_HOST"] = x_host
 
-        if x_port := self._get_real_value(
-            self.x_port, environ_get("HTTP_X_FORWARDED_PORT")
-        ):
+        if (
+            x_port := self._get_real_value(
+                self.x_port, environ_get("HTTP_X_FORWARDED_PORT")
+            )
+        ) and (x_port := self._validate_port(x_port)) is not None:
             if host := environ_get("HTTP_HOST"):
                 # "]" to check for IPv6 address without port
                 if ":" in host and not host.endswith("]"):
@@ -169,9 +248,11 @@ class ProxyFix:
 
                 environ["HTTP_HOST"] = f"{host}:{x_port}"
 
-        if x_prefix := self._get_real_value(
-            self.x_prefix, environ_get("HTTP_X_FORWARDED_PREFIX")
-        ):
+        if (
+            x_prefix := self._get_real_value(
+                self.x_prefix, environ_get("HTTP_X_FORWARDED_PREFIX")
+            )
+        ) and (x_prefix := self._validate_prefix(x_prefix)) is not None:
             environ["SCRIPT_NAME"] = x_prefix
 
         return self.app(environ, start_response)
