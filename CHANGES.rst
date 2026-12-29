@@ -274,6 +274,8 @@ Version 3.2.0
     deprecated. :issue:`3290`
 -   ``ProxyFix`` does not modify ``SERVER_NAME`` or ``SERVER_PORT``.
     :issue:`3294`
+-   ``ProxyFix`` ignores a selected forwarded value with invalid syntax,
+    as documented, instead of trusting it verbatim. :issue:`3368`
 -   ``Request.application`` passes type checking when decorating a method.
     :issue:`3295`
 -   Removed the ``DebuggedApplication`` ``request_key`` parameter and attribute.
